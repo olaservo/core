@@ -7,7 +7,7 @@ here is independent of the lower level transport protocol.
 See https://modelcontextprotocol.io/docs/concepts/architecture#implementation-example
 """
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 import json
 import logging
@@ -15,13 +15,16 @@ from typing import Any, cast
 
 from mcp import types
 from mcp.server import Server, ServerRequestContext
+from mcp.shared.exceptions import MCPError
 import probatio
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
 
+from . import agent_extensions as ext
 from .const import DOMAIN, STATELESS_LLM_API
+from .tasks import TASKS, Owner, ScriptRun, ScriptTasks, TaskParams, UpdateParams
 from .types import MCPRequestContext
 
 _LOGGER = logging.getLogger(__name__)
@@ -91,6 +94,7 @@ async def create_server(
     llm_context: llm.LLMContext,
     read_only: bool,
     base_url: str,
+    tasks: ScriptTasks | None,
 ) -> Server:
     """Create a new Model Context Protocol Server.
 
@@ -102,14 +106,7 @@ async def create_server(
     async def get_api_instance(
         ctx: ServerRequestContext[Any, MCPRequestContext],
     ) -> llm.APIInstance:
-        """Get the LLM API selected."""
-        device_id: object = ctx.request.device_id if ctx.request is not None else None
-        # Request metadata is authoritative, including an explicit null device ID.
-        if ctx.meta is not None:
-            device_id = ctx.meta.get(META_DEVICE_ID, device_id)
-        if device_id is not None and not isinstance(device_id, str):
-            raise ValueError(f"{META_DEVICE_ID} must be a string")
-
+        device_id = device_for(ctx)
         return await async_get_api_instance(
             hass, llm_api_id, replace(llm_context, device_id=device_id), read_only
         )
@@ -177,6 +174,16 @@ async def create_server(
         params: types.ReadResourceRequestParams,
     ) -> types.ReadResourceResult:
         uri = params.uri
+        if tasks is not None and str(uri) == ext.URI:
+            if not _has_live_context_tool(await get_api_instance(ctx)):
+                raise MCPError(code=-32602, message="Unknown skill resource")
+            return types.ReadResourceResult(
+                contents=[
+                    types.TextResourceContents(
+                        uri=ext.URI, mime_type="text/markdown", text=ext.BODY
+                    )
+                ]
+            )
         if str(uri) != SNAPSHOT_RESOURCE_URI:
             raise ValueError(f"Unknown resource: {uri}")
 
@@ -218,7 +225,7 @@ async def create_server(
     async def call_tool(
         ctx: ServerRequestContext[Any],
         params: types.CallToolRequestParams,
-    ) -> types.CallToolResult:
+    ) -> types.CallToolResult | dict[str, Any]:
         """Handle calling tools."""
         llm_api = await get_api_instance(ctx)
         tool_input = llm.ToolInput(
@@ -226,26 +233,27 @@ async def create_server(
         )
         _LOGGER.debug("Tool call: %s(%s)", tool_input.tool_name, tool_input.tool_args)
 
-        try:
-            tool_response = await llm_api.async_call_tool(tool_input)
-        except (HomeAssistantError, probatio.Invalid) as e:
-            return types.CallToolResult(
-                content=[
-                    types.TextContent(type="text", text=f"Error calling tool: {e}")
-                ],
-                is_error=True,
+        tool = next((t for t in llm_api.tools if t.name == params.name), None)
+        if isinstance(tool, llm.NamespacedTool):
+            tool = tool.tool
+        if (
+            tasks is not None
+            and isinstance(tool, llm.ActionTool)
+            and tool.integration == "script"
+            and supports_tasks(ctx)
+        ):
+            return await tasks.async_start(
+                hass, owner(ctx), params.name, lambda: invoke(llm_api, tool_input)
             )
-        return types.CallToolResult(
-            content=[
-                types.TextContent(
-                    type="text",
-                    text=json.dumps(tool_response.data, ensure_ascii=False),
-                )
-            ],
-            is_error=tool_response.error,
-        )
+        return await invoke(llm_api, tool_input)
 
-    return Server[Any](
+    def owner(ctx: ServerRequestContext[Any]) -> Owner:
+        if llm_context.context is None or not (user_id := llm_context.context.user_id):
+            raise MCPError(code=-32602, message="Authenticated task owner required")
+        apis = (llm_api_id,) if isinstance(llm_api_id, str) else tuple(llm_api_id)
+        return user_id, apis, read_only, device_for(ctx)
+
+    server = Server[Any](
         name="home-assistant",
         icons=[
             types.Icon(
@@ -261,3 +269,156 @@ async def create_server(
         on_list_tools=list_tools,
         on_call_tool=call_tool,
     )
+    if tasks is None:
+        return server
+    register_tasks(server, tasks, owner, get_api_instance)
+    register_assist_extensions(server, hass, llm_context, llm_api_id, get_api_instance)
+    return server
+
+
+def device_for(ctx: ServerRequestContext[Any, MCPRequestContext]) -> str | None:
+    """Resolve the caller device for this request."""
+    device_id: object = ctx.request.device_id if ctx.request is not None else None
+    # Request metadata is authoritative, including an explicit null device ID.
+    if ctx.meta is not None:
+        device_id = ctx.meta.get(META_DEVICE_ID, device_id)
+    if device_id is not None and not isinstance(device_id, str):
+        raise ValueError(f"{META_DEVICE_ID} must be a string")
+
+    return device_id
+
+
+async def invoke(
+    llm_api: llm.APIInstance, tool_input: llm.ToolInput
+) -> types.CallToolResult:
+    """Invoke the tool using the caller's selected API."""
+    try:
+        tool_response = await llm_api.async_call_tool(tool_input)
+    except (HomeAssistantError, probatio.Invalid) as e:
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Error calling tool: {e}")],
+            is_error=True,
+        )
+    return types.CallToolResult(
+        content=[
+            types.TextContent(
+                type="text",
+                text=json.dumps(tool_response.data, ensure_ascii=False),
+            )
+        ],
+        is_error=tool_response.error,
+    )
+
+
+def supports_tasks(ctx: ServerRequestContext[Any]) -> bool:
+    """Check the task declaration on this request."""
+    capabilities = ctx.session.client_capabilities
+    return bool(
+        capabilities and capabilities.extensions and TASKS in capabilities.extensions
+    )
+
+
+def register_tasks(
+    server: Server,
+    tasks: ScriptTasks,
+    owner: Callable[[ServerRequestContext[Any]], Owner],
+    get_api_instance: Callable[[ServerRequestContext[Any]], Awaitable[llm.APIInstance]],
+) -> None:
+    """Register operations on stored script calls."""
+
+    async def find_run(ctx: ServerRequestContext[Any], task_id: str) -> ScriptRun:
+        if not supports_tasks(ctx):
+            raise MCPError(
+                code=-32021,
+                message="Missing required client capability",
+                data={"requiredCapabilities": {"extensions": {TASKS: {}}}},
+            )
+        run = tasks.runs.get(task_id)
+        if (
+            run is None
+            or run.owner != owner(ctx)
+            or not any(
+                tool.name == run.tool for tool in (await get_api_instance(ctx)).tools
+            )
+        ):
+            raise MCPError(code=-32602, message="Unknown task")
+        return run
+
+    async def get_task(
+        ctx: ServerRequestContext[Any], params: TaskParams
+    ) -> dict[str, Any]:
+        return (await find_run(ctx, params.task_id)).describe(params.task_id)
+
+    async def cancel_task(
+        ctx: ServerRequestContext[Any], params: TaskParams
+    ) -> dict[str, Any]:
+        (await find_run(ctx, params.task_id)).worker.cancel()
+        return {"resultType": "complete"}
+
+    async def update_task(
+        ctx: ServerRequestContext[Any], params: UpdateParams
+    ) -> dict[str, Any]:
+        await find_run(ctx, params.task_id)
+        return {"resultType": "complete"}
+
+    server.extensions[TASKS] = {}
+    server.add_request_handler("tasks/get", TaskParams, get_task)
+    server.add_request_handler("tasks/cancel", TaskParams, cancel_task)
+    server.add_request_handler("tasks/update", UpdateParams, update_task)
+
+
+def register_assist_extensions(
+    server: Server,
+    hass: HomeAssistant,
+    llm_context: llm.LLMContext,
+    llm_api_id: str | list[str],
+    get_api_instance: Callable[[ServerRequestContext[Any]], Awaitable[llm.APIInstance]],
+) -> None:
+    """Register discovery and polling for the active Assist context."""
+
+    async def list_skills(
+        ctx: ServerRequestContext[Any], params: types.PaginatedRequestParams
+    ) -> dict[str, Any]:
+        available = _has_live_context_tool(await get_api_instance(ctx))
+        return {
+            "skills": [ext.MANIFEST] if available else [],
+            "ttlMs": 0,
+            "cacheScope": "private",
+        }
+
+    async def get_skill(
+        ctx: ServerRequestContext[Any], params: types.ReadResourceRequestParams
+    ) -> dict[str, Any]:
+        if str(params.uri) != ext.URI or not _has_live_context_tool(
+            await get_api_instance(ctx)
+        ):
+            raise MCPError(code=-32602, message="Unknown skill")
+        return {"skill": ext.MANIFEST, "ttlMs": 0, "cacheScope": "private"}
+
+    configured = [llm_api_id] if isinstance(llm_api_id, str) else llm_api_id
+    offers_assist = bool(
+        {STATELESS_LLM_API, llm.LLM_API_ASSIST}.intersection(configured)
+    )
+
+    async def list_events(
+        ctx: ServerRequestContext[Any], params: types.PaginatedRequestParams
+    ) -> dict[str, Any]:
+        return {"events": [ext.EVENT]}
+
+    async def poll_event(
+        ctx: ServerRequestContext[Any], params: ext.PollParams
+    ) -> dict[str, Any]:
+        if params.name != ext.EVENT_NAME:
+            raise MCPError(code=-32023, message="Unknown event")
+        return await ext.poll_state(
+            hass, llm_context.context.user_id if llm_context.context else None, params
+        )
+
+    server.extensions[ext.SKILLS] = {}
+    server.add_request_handler("skills/list", types.PaginatedRequestParams, list_skills)
+    server.add_request_handler("skills/get", types.ReadResourceRequestParams, get_skill)
+    if not offers_assist:
+        return
+    server.extensions[ext.EVENTS] = {}
+    server.add_request_handler("events/list", types.PaginatedRequestParams, list_events)
+    server.add_request_handler("events/poll", ext.PollParams, poll_event)
