@@ -1726,11 +1726,20 @@ async def test_assist_state_event(
     change = (await modern_rpc("events/poll", params, name=name))["result"]
     (occurrence,) = change["events"]
     assert occurrence["data"] == {"entity_id": TEST_ENTITY, "state": STATE_ON}
-    assert change["truncated"]
+    assert not change["truncated"]
     params["cursor"] = change["cursor"]
-    assert (await modern_rpc("events/poll", params, name=name))["result"][
-        "events"
-    ] == []
+    quiet = (await modern_rpc("events/poll", params, name=name))["result"]
+    assert quiet["events"] == []
+    assert not quiet["truncated"]
+    hass.states.async_set(TEST_ENTITY, STATE_OFF)
+    hass.states.async_set(TEST_ENTITY, STATE_ON)
+    skipped = (await modern_rpc("events/poll", params, name=name))["result"]
+    (occurrence,) = skipped["events"]
+    assert occurrence["data"] == {"entity_id": TEST_ENTITY, "state": STATE_ON}
+    assert skipped["truncated"]
+    params["cursor"] = "0" * 64
+    assert (await modern_rpc("events/poll", params, name=name))["result"]["truncated"]
+    params["cursor"] = skipped["cursor"]
     async_expose_entity(hass, CONVERSATION_DOMAIN, TEST_ENTITY, False)
     assert (await modern_rpc("events/poll", params, name=name))["error"][
         "code"

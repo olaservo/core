@@ -193,13 +193,15 @@ async def create_mcp_server(
         request.method == "POST"
         and request.headers.get(MCP_PROTOCOL_VERSION_HEADER) == "2026-07-28"
     )
+    manager = entries[0].runtime_data if modern and entries else None
     server = await create_server(
         hass,
         llm_api_id,
         llm_context,
         read_only,
         str(request.url.origin()),
-        entries[0].runtime_data.tasks if modern and entries else None,
+        manager.tasks if manager else None,
+        manager.watch if manager else None,
     )
     options = await hass.async_add_executor_job(
         server.create_initialization_options  # Reads package for version info

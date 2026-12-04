@@ -95,6 +95,7 @@ async def create_server(
     read_only: bool,
     base_url: str,
     tasks: ScriptTasks | None,
+    watch: ext.StateWatch | None,
 ) -> Server:
     """Create a new Model Context Protocol Server.
 
@@ -269,10 +270,12 @@ async def create_server(
         on_list_tools=list_tools,
         on_call_tool=call_tool,
     )
-    if tasks is None:
+    if tasks is None or watch is None:
         return server
     register_tasks(server, tasks, owner, get_api_instance)
-    register_assist_extensions(server, hass, llm_context, llm_api_id, get_api_instance)
+    register_assist_extensions(
+        server, hass, llm_context, llm_api_id, get_api_instance, watch
+    )
     return server
 
 
@@ -373,6 +376,7 @@ def register_assist_extensions(
     llm_context: llm.LLMContext,
     llm_api_id: str | list[str],
     get_api_instance: Callable[[ServerRequestContext[Any]], Awaitable[llm.APIInstance]],
+    watch: ext.StateWatch,
 ) -> None:
     """Register discovery and polling for the active Assist context."""
 
@@ -411,7 +415,10 @@ def register_assist_extensions(
         if params.name != ext.EVENT_NAME:
             raise MCPError(code=-32023, message="Unknown event")
         return await ext.poll_state(
-            hass, llm_context.context.user_id if llm_context.context else None, params
+            hass,
+            watch,
+            llm_context.context.user_id if llm_context.context else None,
+            params,
         )
 
     server.extensions[ext.SKILLS] = {}
