@@ -33,7 +33,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
 import logging
-from typing import get_args
 
 from aiohttp import web
 from aiohttp.web_exceptions import HTTPBadRequest, HTTPForbidden, HTTPNotFound
@@ -46,6 +45,12 @@ from mcp.server.runner import Connection, TransportContext, serve_connection
 from mcp.server.streamable_http import (
     DEFAULT_NEGOTIATED_VERSION,
     MCP_PROTOCOL_VERSION_HEADER,
+)
+from mcp.shared.inbound import (
+    InboundLadderRejection,
+    classify_inbound_request,
+    decode_header_value,
+    find_duplicated_routing_header,
 )
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
@@ -72,11 +77,6 @@ _LOGGER = logging.getLogger(__name__)
 STREAMABLE_API = "/api/mcp"
 TIMEOUT = 60  # Seconds
 
-KNOWN_MCP_METHODS: frozenset[str] = frozenset(
-    req_cls.model_fields["method"].default
-    for req_cls in get_args(types.ClientRequest)
-    if "method" in req_cls.model_fields
-)
 JSONRPC_MESSAGE_ADAPTER: pydantic.TypeAdapter[types.JSONRPCMessage] = (
     pydantic.TypeAdapter(types.JSONRPCMessage)
 )
@@ -188,8 +188,20 @@ async def create_mcp_server(
         assistant=conversation.DOMAIN,
         device_id=None,
     )
+    entries = hass.config_entries.async_loaded_entries(DOMAIN)
+    modern = (
+        request.method == "POST"
+        and request.headers.get(MCP_PROTOCOL_VERSION_HEADER) == "2026-07-28"
+    )
+    manager = entries[0].runtime_data if modern and entries else None
     server = await create_server(
-        hass, llm_api_id, llm_context, read_only, str(request.url.origin())
+        hass,
+        llm_api_id,
+        llm_context,
+        read_only,
+        str(request.url.origin()),
+        manager.tasks if manager else None,
+        manager.watch if manager else None,
     )
     options = await hass.async_add_executor_job(
         server.create_initialization_options  # Reads package for version info
@@ -325,26 +337,47 @@ async def _async_handle_streamable_message(
         _LOGGER.debug("Notification or response received, returning 202")
         return web.Response(status=HTTPStatus.ACCEPTED)
 
-    if message.method not in KNOWN_MCP_METHODS:
-        error_response = types.JSONRPCError(
-            jsonrpc="2.0",
-            id=message.id,
-            error=types.ErrorData(
-                code=types.METHOD_NOT_FOUND,
-                message="Method not found",
-                data=message.method,
-            ),
-        )
-        return web.json_response(
-            data=error_response.model_dump(by_alias=True, exclude_none=True),
-        )
+    client_info = client_capabilities = None
+    if request.headers.get(MCP_PROTOCOL_VERSION_HEADER) == "2026-07-28":
+        route = classify_inbound_request(json_data, headers=request.headers)
+        duplicate = find_duplicated_routing_header(request.headers.items())
+        name_field = {
+            "events/poll": "name",
+            "tasks/get": "taskId",
+            "tasks/update": "taskId",
+            "tasks/cancel": "taskId",
+        }.get(message.method)
+        if isinstance(route, InboundLadderRejection):
+            code, reason = route.code, route.message
+        elif duplicate or (
+            name_field
+            and (message.params or {}).get(name_field) is not None
+            and decode_header_value(request.headers.get("Mcp-Name"))
+            != message.params[name_field]
+        ):
+            code, reason = -32020, "Routing header mismatch"
+        else:
+            client_info, client_capabilities = (
+                route.client_info,
+                route.client_capabilities,
+            )
+            code, reason = None, None
+        if code is not None:
+            return web.json_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "error": {"code": code, "message": reason},
+                },
+                status=HTTPStatus.BAD_REQUEST,
+            )
+
+    server, options = await create_mcp_server(request, context, llm_api_id, read_only)
 
     # The MCP server runs as a background task for the duration of the
     # request. We open a buffered stream pair to communicate with it. The
     # request is sent to the MCP server and we wait for a single response
     # then shut down the server.
-    server, options = await create_mcp_server(request, context, llm_api_id, read_only)
-
     protocol_version = (
         request.headers.get(MCP_PROTOCOL_VERSION_HEADER) or DEFAULT_NEGOTIATED_VERSION
     )
@@ -358,7 +391,9 @@ async def _async_handle_streamable_message(
                 kind="streamable-http", can_send_request=False
             ),
         )
-        connection = Connection.from_envelope(protocol_version, None, None)
+        connection = Connection.from_envelope(
+            protocol_version, client_info, client_capabilities
+        )
 
         async def run_server() -> None:
             async with server.lifespan(server) as lifespan_state:
