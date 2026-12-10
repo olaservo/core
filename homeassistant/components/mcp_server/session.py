@@ -15,6 +15,9 @@ from mcp.shared.message import SessionMessage
 
 from homeassistant.util import ulid as ulid_util
 
+from .agent_extensions import StateWatch
+from .tasks import ScriptTasks
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -34,6 +37,8 @@ class SessionManager:
 
     def __init__(self) -> None:
         """Initialize the SSE server transport."""
+        self.tasks = ScriptTasks()
+        self.watch = StateWatch()
         self._sessions: dict[str, Session] = {}
 
     @asynccontextmanager
@@ -60,6 +65,8 @@ class SessionManager:
 
     def close(self) -> None:
         """Close any open sessions."""
+        self.tasks.close()
+        self.watch.close()
         for session in self._sessions.values():
             session.read_stream_writer.close()
         self._sessions.clear()

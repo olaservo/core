@@ -1,7 +1,9 @@
 """Test the Model Context Protocol Server init module."""
 
+import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from hashlib import sha256
 from http import HTTPStatus
 import json
 import logging
@@ -27,6 +29,7 @@ from pytest_homeassistant.common import MockConfigEntry, setup_test_component_pl
 from pytest_homeassistant.typing import ClientSessionGenerator
 from yarl import URL
 
+from homeassistant.auth.models import User
 from homeassistant.components.conversation import DOMAIN as CONVERSATION_DOMAIN
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.components.intent import async_register_timer_handler
@@ -1368,7 +1371,7 @@ async def test_mcp_tool_call_unicode(
     mock_api.tools = []
     mock_api.custom_serializer = None
     mock_api.async_call_tool.return_value = llm.ToolResult(
-        data={"message": "这是一个测试"}
+        data={"message": "Ã¨Â¿â„¢Ã¦ËœÂ¯Ã¤Â¸â‚¬Ã¤Â¸ÂªÃ¦Âµâ€¹Ã¨Â¯â€¢"}
     )
 
     # We need to ensure when the server calls llm.async_get_api, it gets our mock
@@ -1389,7 +1392,7 @@ async def test_mcp_tool_call_unicode(
 
     # Check that the text contains the raw unicode characters, NOT the escaped version
     response_text = result.content[0].text
-    assert "这是一个测试" in response_text
+    assert "Ã¨Â¿â„¢Ã¦ËœÂ¯Ã¤Â¸â‚¬Ã¤Â¸ÂªÃ¦Âµâ€¹Ã¨Â¯â€¢" in response_text
     assert "\\u" not in response_text
 
 
@@ -1634,3 +1637,295 @@ async def test_unsupported_method_returns_method_not_found(
         },
     }
     assert "Failed to validate request" not in caplog.text
+
+
+@pytest.fixture
+async def modern_rpc(
+    hass_client: ClientSessionGenerator,
+    hass_read_only_access_token: str,
+) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Send an authenticated modern Streamable HTTP request."""
+    client = await hass_client()
+    other_client = await hass_client(hass_read_only_access_token)
+
+    async def rpc(
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        tasks: bool = False,
+        name: str | None = None,
+        status: int = 200,
+        other_user: bool = False,
+    ) -> dict[str, Any]:
+        version = "2026-07-28"
+        meta = {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {
+                "extensions": {"io.modelcontextprotocol/tasks": {}} if tasks else {}
+            },
+        }
+        headers = {
+            "Accept": CONTENT_TYPE_JSON,
+            "MCP-Protocol-Version": version,
+            "Mcp-Method": method,
+        }
+        if name is not None:
+            headers["Mcp-Name"] = name
+        response = await (other_client if other_user else client).post(
+            STREAMABLE_API,
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": {"_meta": meta, **(params or {})},
+            },
+        )
+        assert response.status == status, await response.text()
+        return await response.json()
+
+    return rpc
+
+
+async def test_assist_skill_manifest(
+    modern_rpc: Callable[..., Awaitable[dict[str, Any]]],
+) -> None:
+    """Discover, resolve, and verify the bytes through the public endpoint."""
+    discovery = await modern_rpc("server/discover")
+    extensions = discovery["result"]["capabilities"]["extensions"]
+    for name in ("tasks", "events", "skills"):
+        assert f"io.modelcontextprotocol/{name}" in extensions
+    listed = await modern_rpc("skills/list")
+    (entry,) = listed["result"]["skills"]
+    uri = entry["uri"]
+    assert (await modern_rpc("skills/get", {"uri": uri}))["result"]["skill"] == entry
+    resource = await modern_rpc("resources/read", {"uri": uri}, name=uri)
+    body = resource["result"]["contents"][0]["text"].encode()
+    assert entry["resources"] == [
+        {"uri": uri, "size": len(body), "digest": "sha256:" + sha256(body).hexdigest()}
+    ]
+    assert (await modern_rpc("skills/get", {"uri": "skill://unknown/SKILL.md"}))[
+        "error"
+    ]["code"] == -32602
+    assert (await modern_rpc("absent/list"))["error"]["code"] == -32601
+
+
+async def test_assist_state_event(
+    hass: HomeAssistant, modern_rpc: Callable[..., Awaitable[dict[str, Any]]]
+) -> None:
+    """Bootstrap, replay, deduplicate, and recheck exposure on every poll."""
+    (event,) = (await modern_rpc("events/list"))["result"]["events"]
+    name = event["name"]
+    params = {"name": name, "arguments": {"entity_id": TEST_ENTITY}}
+    assert (await modern_rpc("events/poll", params, status=400))["error"][
+        "code"
+    ] == -32020
+    first = (await modern_rpc("events/poll", params, name=name))["result"]
+    assert first["events"] == []
+    hass.states.async_set(TEST_ENTITY, STATE_ON)
+    params["cursor"] = first["cursor"]
+    change = (await modern_rpc("events/poll", params, name=name))["result"]
+    (occurrence,) = change["events"]
+    assert occurrence["data"] == {"entity_id": TEST_ENTITY, "state": STATE_ON}
+    assert not change["truncated"]
+    params["cursor"] = change["cursor"]
+    quiet = (await modern_rpc("events/poll", params, name=name))["result"]
+    assert quiet["events"] == []
+    assert not quiet["truncated"]
+    hass.states.async_set(TEST_ENTITY, STATE_OFF)
+    hass.states.async_set(TEST_ENTITY, STATE_ON)
+    skipped = (await modern_rpc("events/poll", params, name=name))["result"]
+    (occurrence,) = skipped["events"]
+    assert occurrence["data"] == {"entity_id": TEST_ENTITY, "state": STATE_ON}
+    assert skipped["truncated"]
+    params["cursor"] = "0" * 64
+    assert (await modern_rpc("events/poll", params, name=name))["result"]["truncated"]
+    params["cursor"] = skipped["cursor"]
+    async_expose_entity(hass, CONVERSATION_DOMAIN, TEST_ENTITY, False)
+    assert (await modern_rpc("events/poll", params, name=name))["error"][
+        "code"
+    ] == -32024
+
+
+async def test_assist_state_event_by_name(
+    hass: HomeAssistant,
+    modern_rpc: Callable[..., Awaitable[dict[str, Any]]],
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Resolve an Assist alias and keep the watch on its original readable entity."""
+    entity_registry.async_update_entity(TEST_ENTITY, aliases={"Evening Beacon"})
+    name = "assist.entity_state_changed"
+
+    async def poll(
+        arguments: dict[str, Any], cursor: str | None = None
+    ) -> dict[str, Any]:
+        return await modern_rpc(
+            "events/poll",
+            {"name": name, "arguments": arguments, "cursor": cursor},
+            name=name,
+        )
+
+    arguments = {"name": "evening beacon", "area": "Kitchen", "domain": ["LIGHT"]}
+    first = (await poll(arguments))["result"]
+    assert not first["events"]
+    hass.states.async_set(TEST_ENTITY, STATE_ON)
+    change = (await poll(arguments, first["cursor"]))["result"]
+    assert [event["data"] for event in change["events"]] == [
+        {"entity_id": TEST_ENTITY, "state": STATE_ON}
+    ]
+    assert not change["truncated"]
+    assert (await poll({"name": "beacon"}))["result"]["cursor"] == change["cursor"]
+    assert (await poll({"name": "evening beacon", "domain": "switch"}))["error"][
+        "code"
+    ] == -32024
+
+    other = "switch.legacy_switch"
+    hass.states.async_set(other, STATE_OFF, {"friendly_name": "Evening Beacon"})
+    async_expose_entity(hass, CONVERSATION_DOMAIN, other, False)
+    assert (await poll({"name": "evening beacon"}))["result"]["cursor"] == change[
+        "cursor"
+    ]
+    async_expose_entity(hass, CONVERSATION_DOMAIN, other, True)
+    assert (await poll({"name": "evening beacon"}))["error"]["code"] == -32602
+    assert (await poll(arguments))["result"]["cursor"] == change["cursor"]
+    async_expose_entity(hass, CONVERSATION_DOMAIN, TEST_ENTITY, False)
+    assert (await poll(arguments, change["cursor"]))["error"]["code"] == -32024
+    assert (await poll({"name": "evening beacon"}, change["cursor"]))["error"][
+        "code"
+    ] == -32024
+    assert (await poll({"name": "evening beacon"}))["result"]["cursor"] != change[
+        "cursor"
+    ]
+    async_expose_entity(hass, CONVERSATION_DOMAIN, other, False)
+    assert (await poll({"name": "evening beacon"}))["error"]["code"] == -32024
+
+
+async def test_assist_state_event_read_permissions(
+    hass: HomeAssistant,
+    modern_rpc: Callable[..., Awaitable[dict[str, Any]]],
+    hass_read_only_user: User,
+) -> None:
+    """An unreadable same-name entity cannot cause ambiguity or receive a watch."""
+    other = "light.second"
+    hass.states.async_set(other, STATE_OFF, {"friendly_name": "Kitchen Light"})
+    async_expose_entity(hass, CONVERSATION_DOMAIN, other, True)
+    name = "assist.entity_state_changed"
+    params = {"name": name, "arguments": {"name": "Kitchen Light"}}
+    allowed = {TEST_ENTITY}
+    with patch.object(
+        hass_read_only_user.permissions,
+        "check_entity",
+        side_effect=lambda entity_id, key: entity_id in allowed,
+    ):
+        first = await modern_rpc("events/poll", params, name=name, other_user=True)
+        allowed.clear()
+        denied = await modern_rpc(
+            "events/poll",
+            {**params, "cursor": first["result"]["cursor"]},
+            name=name,
+            other_user=True,
+        )
+    assert denied["error"]["code"] == -32024
+
+
+async def test_script_task(
+    hass: HomeAssistant, modern_rpc: Callable[..., Awaitable[dict[str, Any]]]
+) -> None:
+    """A negotiated script runs once and its result survives the creating POST."""
+    assert await async_setup_component(
+        hass, "script", {"script": {"example": {"sequence": [{"event": "example"}]}}}
+    )
+    await hass.async_block_till_done()
+    async_expose_entity(hass, CONVERSATION_DOMAIN, "script.example", True)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def script(*args: Any) -> llm.ToolResult:
+        started.set()
+        await finish.wait()
+        return llm.ToolResult(data={"result": "finished"})
+
+    name = "script__example"
+    with patch.object(llm.ActionTool, "async_call", side_effect=script) as call:
+        created = (
+            await modern_rpc("tools/call", {"name": name}, name=name, tasks=True)
+        )["result"]
+        assert created["resultType"] == "task"
+        task_id = created["taskId"]
+        params = {"taskId": task_id}
+        await asyncio.wait_for(started.wait(), 2)
+        assert (await modern_rpc("tasks/get", params, name=task_id))["error"][
+            "code"
+        ] == -32021
+        assert (await modern_rpc("tasks/get", params, name=task_id, tasks=True))[
+            "result"
+        ]["status"] == "working"
+        for method in ("tasks/get", "tasks/cancel"):
+            denied = await modern_rpc(
+                method, params, name=task_id, tasks=True, other_user=True
+            )
+            assert denied["error"]["code"] == -32602
+        finish.set()
+        result = (await modern_rpc("tasks/get", params, name=task_id, tasks=True))[
+            "result"
+        ]
+        assert result["status"] == "completed"
+        assert json.loads(result["result"]["content"][0]["text"]) == {
+            "result": "finished"
+        }
+        call.assert_awaited_once()
+        inline = (await modern_rpc("tools/call", {"name": name}, name=name))["result"]
+        assert inline["resultType"] == "complete"
+        async_expose_entity(hass, CONVERSATION_DOMAIN, "script.example", False)
+        assert (await modern_rpc("tasks/get", params, name=task_id, tasks=True))[
+            "error"
+        ]["code"] == -32602
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_real_script_task(
+    hass: HomeAssistant,
+    modern_rpc: Callable[..., Awaitable[dict[str, Any]]],
+    cancel: bool,
+) -> None:
+    """Run a real Assist script across requests and exercise both terminal paths."""
+    hass.states.async_set("sensor.release_script", "waiting")
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "wait_for_release": {
+                    "sequence": [
+                        {
+                            "wait_template": "{{ is_state('sensor.release_script', 'released') }}"
+                        },
+                        {"event": "script_released"},
+                    ]
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    async_expose_entity(hass, CONVERSATION_DOMAIN, "script.wait_for_release", True)
+    name = "script__wait_for_release"
+    created = await modern_rpc("tools/call", {"name": name}, tasks=True, name=name)
+    task_id = created["result"]["taskId"]
+    params = {"taskId": task_id}
+    if cancel:
+        ack = await modern_rpc("tasks/cancel", params, tasks=True, name=task_id)
+        assert ack["result"]["resultType"] == "complete"
+    else:
+        hass.states.async_set("sensor.release_script", "released")
+    async with asyncio.timeout(5):
+        while True:
+            result = (await modern_rpc("tasks/get", params, tasks=True, name=task_id))[
+                "result"
+            ]
+            if result["status"] != "working":
+                break
+            await asyncio.sleep(0.01)
+    assert result["status"] == ("cancelled" if cancel else "completed")
+    if not cancel:
+        fast = await modern_rpc("tools/call", {"name": name}, tasks=True, name=name)
+        assert fast["result"]["resultType"] == "complete"
+    hass.states.async_set("sensor.release_script", "released")

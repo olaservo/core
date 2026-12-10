@@ -247,6 +247,56 @@ def _live_context_match_error(
     return "No entities matched the provided filter"
 
 
+@callback
+def async_match_live_context_states(
+    hass: HomeAssistant,
+    states: list[State],
+    name_filter: str | None,
+    area_filter: str | None,
+    domain_filter: list[str] | None,
+) -> intent.MatchTargetsResult:
+    """Match among the supplied visible states, preferring exact names and aliases."""
+    if not states:
+        return intent.MatchTargetsResult(False, intent.MatchFailedReason.NAME)
+
+    match_result = intent.async_match_targets(
+        hass,
+        intent.MatchTargetsConstraints(
+            name=name_filter,
+            area_name=area_filter,
+            domains=domain_filter,
+            # This tool only returns context, so multiple entities
+            # sharing a name (e.g. "AC" in two areas) should all be
+            # returned rather than failing as an ambiguous match.
+            allow_duplicate_names=True,
+        ),
+        states=states,
+    )
+
+    if name_filter and match_result.no_match_reason in (
+        intent.MatchFailedReason.NAME,
+        intent.MatchFailedReason.AREA,
+        intent.MatchFailedReason.DOMAIN,
+    ):
+        # No exact name match, or only outside the area or domain
+        # filters: fall back to the entities whose names contain the
+        # filter. Only the entities the other filters allow are
+        # searched, and without a hit the original error is kept.
+        candidates = states
+        if area_filter or domain_filter:
+            candidates = intent.async_match_targets(
+                hass,
+                intent.MatchTargetsConstraints(
+                    area_name=area_filter,
+                    domains=domain_filter,
+                ),
+                states=states,
+            ).states
+        if found := _search_name_matches(hass, name_filter, candidates):
+            match_result = intent.MatchTargetsResult(is_match=True, states=found)
+    return match_result
+
+
 class GetLiveContextTool(Tool):
     """Tool for getting the current state of exposed entities.
 
@@ -335,43 +385,9 @@ class GetLiveContextTool(Tool):
                 for entity_id in exposed_entities
                 if (state := hass.states.get(entity_id)) is not None
             ]
-            match_result = intent.async_match_targets(
-                hass,
-                intent.MatchTargetsConstraints(
-                    name=name_filter,
-                    area_name=area_filter,
-                    domains=domain_filter,
-                    # This tool only returns context, so multiple entities
-                    # sharing a name (e.g. "AC" in two areas) should all be
-                    # returned rather than failing as an ambiguous match.
-                    allow_duplicate_names=True,
-                ),
-                states=exposed_states,
+            match_result = async_match_live_context_states(
+                hass, exposed_states, name_filter, area_filter, domain_filter
             )
-
-            if name_filter and match_result.no_match_reason in (
-                intent.MatchFailedReason.NAME,
-                intent.MatchFailedReason.AREA,
-                intent.MatchFailedReason.DOMAIN,
-            ):
-                # No exact name match, or only outside the area or domain
-                # filters: fall back to the entities whose names contain the
-                # filter. Only the entities the other filters allow are
-                # searched, and without a hit the original error is kept.
-                candidates = exposed_states
-                if area_filter or domain_filter:
-                    candidates = intent.async_match_targets(
-                        hass,
-                        intent.MatchTargetsConstraints(
-                            area_name=area_filter,
-                            domains=domain_filter,
-                        ),
-                        states=exposed_states,
-                    ).states
-                if found := _search_name_matches(hass, name_filter, candidates):
-                    match_result = intent.MatchTargetsResult(
-                        is_match=True, states=found
-                    )
 
             if not match_result.is_match:
                 return ToolResult(
