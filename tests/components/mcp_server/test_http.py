@@ -29,6 +29,7 @@ from pytest_homeassistant.common import MockConfigEntry, setup_test_component_pl
 from pytest_homeassistant.typing import ClientSessionGenerator
 from yarl import URL
 
+from homeassistant.auth.models import User
 from homeassistant.components.conversation import DOMAIN as CONVERSATION_DOMAIN
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.components.intent import async_register_timer_handler
@@ -1744,6 +1745,87 @@ async def test_assist_state_event(
     assert (await modern_rpc("events/poll", params, name=name))["error"][
         "code"
     ] == -32024
+
+
+async def test_assist_state_event_by_name(
+    hass: HomeAssistant,
+    modern_rpc: Callable[..., Awaitable[dict[str, Any]]],
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Resolve an Assist alias and keep the watch on its original readable entity."""
+    entity_registry.async_update_entity(TEST_ENTITY, aliases={"Evening Beacon"})
+    name = "assist.entity_state_changed"
+
+    async def poll(
+        arguments: dict[str, Any], cursor: str | None = None
+    ) -> dict[str, Any]:
+        return await modern_rpc(
+            "events/poll",
+            {"name": name, "arguments": arguments, "cursor": cursor},
+            name=name,
+        )
+
+    arguments = {"name": "evening beacon", "area": "Kitchen", "domain": ["LIGHT"]}
+    first = (await poll(arguments))["result"]
+    assert not first["events"]
+    hass.states.async_set(TEST_ENTITY, STATE_ON)
+    change = (await poll(arguments, first["cursor"]))["result"]
+    assert [event["data"] for event in change["events"]] == [
+        {"entity_id": TEST_ENTITY, "state": STATE_ON}
+    ]
+    assert not change["truncated"]
+    assert (await poll({"name": "beacon"}))["result"]["cursor"] == change["cursor"]
+    assert (await poll({"name": "evening beacon", "domain": "switch"}))["error"][
+        "code"
+    ] == -32024
+
+    other = "switch.legacy_switch"
+    hass.states.async_set(other, STATE_OFF, {"friendly_name": "Evening Beacon"})
+    async_expose_entity(hass, CONVERSATION_DOMAIN, other, False)
+    assert (await poll({"name": "evening beacon"}))["result"]["cursor"] == change[
+        "cursor"
+    ]
+    async_expose_entity(hass, CONVERSATION_DOMAIN, other, True)
+    assert (await poll({"name": "evening beacon"}))["error"]["code"] == -32602
+    assert (await poll(arguments))["result"]["cursor"] == change["cursor"]
+    async_expose_entity(hass, CONVERSATION_DOMAIN, TEST_ENTITY, False)
+    assert (await poll(arguments, change["cursor"]))["error"]["code"] == -32024
+    assert (await poll({"name": "evening beacon"}, change["cursor"]))["error"][
+        "code"
+    ] == -32024
+    assert (await poll({"name": "evening beacon"}))["result"]["cursor"] != change[
+        "cursor"
+    ]
+    async_expose_entity(hass, CONVERSATION_DOMAIN, other, False)
+    assert (await poll({"name": "evening beacon"}))["error"]["code"] == -32024
+
+
+async def test_assist_state_event_read_permissions(
+    hass: HomeAssistant,
+    modern_rpc: Callable[..., Awaitable[dict[str, Any]]],
+    hass_read_only_user: User,
+) -> None:
+    """An unreadable same-name entity cannot cause ambiguity or receive a watch."""
+    other = "light.second"
+    hass.states.async_set(other, STATE_OFF, {"friendly_name": "Kitchen Light"})
+    async_expose_entity(hass, CONVERSATION_DOMAIN, other, True)
+    name = "assist.entity_state_changed"
+    params = {"name": name, "arguments": {"name": "Kitchen Light"}}
+    allowed = {TEST_ENTITY}
+    with patch.object(
+        hass_read_only_user.permissions,
+        "check_entity",
+        side_effect=lambda entity_id, key: entity_id in allowed,
+    ):
+        first = await modern_rpc("events/poll", params, name=name, other_user=True)
+        allowed.clear()
+        denied = await modern_rpc(
+            "events/poll",
+            {**params, "cursor": first["result"]["cursor"]},
+            name=name,
+            other_user=True,
+        )
+    assert denied["error"]["code"] == -32024
 
 
 async def test_script_task(

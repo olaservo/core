@@ -2,15 +2,17 @@
 
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Any
+from typing import Annotated, Any
 
 from mcp import types
 from mcp.shared.exceptions import MCPError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from homeassistant.auth.models import User
 from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+from homeassistant.components.homeassistant.llm import async_match_live_context_states
 from homeassistant.core import (
     CALLBACK_TYPE,
     Event,
@@ -46,7 +48,8 @@ device, report that its state is unavailable. Read again when the user asks for
 a fresh observation.
 
 For ongoing monitoring, check events/list. If assist.entity_state_changed is
-available and the entity ID is known, poll that event for the individual entity.
+available, watch the device by its Assist name or alias. Add an area or domain
+if needed to identify one device. Use an entity ID directly when it is known.
 A truncated response means intermediate transitions may have been missed.
 """
 MANIFEST = {
@@ -62,18 +65,30 @@ MANIFEST = {
 }
 
 
-class EventArguments(BaseModel):
+class EntityIdArguments(BaseModel):
     """Filter state observations to one entity."""
 
     model_config = ConfigDict(extra="forbid")
     entity_id: str = Field(pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
 
 
+FilterText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class NamedArguments(BaseModel):
+    """Select one readable Assist entity by name or alias."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: FilterText
+    area: FilterText | None = None
+    domain: FilterText | Annotated[list[FilterText], Field(min_length=1)] | None = None
+
+
 class PollParams(types.RequestParams):
     """Parameters for the Events poll delivery mode."""
 
     name: str
-    arguments: EventArguments
+    arguments: EntityIdArguments | NamedArguments
     cursor: str | None = None
     max_age_ms: int | None = Field(default=None, ge=0, strict=True)
     max_events: int | None = Field(default=None, gt=0, strict=True)
@@ -81,9 +96,22 @@ class PollParams(types.RequestParams):
 
 EVENT = {
     "name": EVENT_NAME,
-    "description": "Latest state transition for one exposed entity. Intermediate transitions may be skipped.",
+    "description": (
+        "Watch one exposed entity by entity_id or by Assist name or alias, optionally "
+        "narrowed by area and domain. Intermediate transitions may be skipped."
+    ),
     "delivery": ["poll"],
-    "inputSchema": EventArguments.model_json_schema(),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            **EntityIdArguments.model_json_schema()["properties"],
+            **NamedArguments.model_json_schema()["properties"],
+        },
+        "oneOf": [
+            EntityIdArguments.model_json_schema(),
+            NamedArguments.model_json_schema(),
+        ],
+    },
     "payloadSchema": {
         "type": "object",
         "properties": {"entity_id": {"type": "string"}, "state": {"type": "string"}},
@@ -132,23 +160,64 @@ class StateWatch:
         self.previous.clear()
 
 
+@callback
+def _resolve_state(
+    hass: HomeAssistant, user: User, arguments: EntityIdArguments | NamedArguments
+) -> State:
+    """Resolve one entity within the caller's current read and exposure scope."""
+
+    def visible(entity_id: str) -> bool:
+        return user.permissions.check_entity(
+            entity_id, POLICY_READ
+        ) and async_should_expose(hass, conversation.DOMAIN, entity_id)
+
+    if isinstance(arguments, EntityIdArguments):
+        if visible(arguments.entity_id) and (
+            state := hass.states.get(arguments.entity_id)
+        ):
+            return state
+    else:
+        domains = arguments.domain
+        if isinstance(domains, str):
+            domains = [domains]
+        matches = async_match_live_context_states(
+            hass,
+            [state for state in hass.states.async_all() if visible(state.entity_id)],
+            arguments.name,
+            arguments.area,
+            [domain.lower() for domain in domains] if domains else None,
+        ).states
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise MCPError(
+                code=-32602,
+                message="Several entities match. Specify a more precise name, area or domain.",
+            )
+    raise MCPError(code=-32024, message="Entity unavailable to this caller")
+
+
 async def poll_state(
     hass: HomeAssistant, watch: StateWatch, user_id: str | None, params: PollParams
 ) -> dict[str, Any]:
     """Return the current transition after a caller's watermark."""
-    entity_id = params.arguments.entity_id
     user = await hass.auth.async_get_user(user_id) if user_id else None
-    if (
-        user is None
-        or not user.permissions.check_entity(entity_id, POLICY_READ)
-        or not async_should_expose(hass, conversation.DOMAIN, entity_id)
-        or (state := hass.states.get(entity_id)) is None
-    ):
+    if user is None:
         raise MCPError(code=-32024, message="Entity unavailable to this caller")
+    state = _resolve_state(hass, user, params.arguments)
+    entity_id = state.entity_id
+    previous_cursor = params.cursor
+    if isinstance(params.arguments, NamedArguments) and previous_cursor is not None:
+        # A continuing name-based watch must never switch to a different entity.
+        target, _, previous_cursor = previous_cursor.partition("/")
+        if target != entity_id or not previous_cursor:
+            raise MCPError(
+                code=-32024, message="Watch target changed. Start a new watch."
+            )
     watch.async_watch(hass, entity_id)
     timestamp = state.last_changed.isoformat()
     cursor = _cursor(state)
-    changed = params.cursor is not None and params.cursor != cursor
+    changed = previous_cursor is not None and previous_cursor != cursor
     events = []
     if changed and (
         params.max_age_ms is None
@@ -166,11 +235,13 @@ async def poll_state(
     return {
         "resultType": "complete",
         "events": events,
-        "cursor": cursor,
+        "cursor": f"{entity_id}/{cursor}"
+        if isinstance(params.arguments, NamedArguments)
+        else cursor,
         # A gap is certain or possible unless the caller's cursor is the state
         # just before this one and that transition is in this response.
         "truncated": changed
-        and (not events or params.cursor != watch.previous[entity_id]),
+        and (not events or previous_cursor != watch.previous[entity_id]),
         "hasMore": False,
         "nextPollMs": 5000,
     }
